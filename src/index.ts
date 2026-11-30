@@ -13,8 +13,10 @@ export const BLOWFISH_NUM_ROUNDS = 16;
 /** Algorithm marker written by this library. */
 export const ALG = "2a";
 
+export type SupportedAlgs = "2a" | "2b" | "2y";
+
 /** Algorithms accepted by {@link verify}. They only differ for passwords over 72 bytes, which this library rejects. */
-export const SUPPORTED_ALGS = ["2a", "2b", "2y"] as const;
+export const SUPPORTED_ALGS: Array<SupportedAlgs> = ["2a", "2b", "2y"] as const;
 
 export const MIN_COST = 4;
 
@@ -39,7 +41,7 @@ const BCRYPT_SALT_RE = /^[./A-Za-z0-9]{22}$/;
 const BCRYPT_HASH_RE = /^\$2([aby])\$([0-9]{2})\$([./A-Za-z0-9]{53})$/;
 
 interface ParsedHash {
-  alg: (typeof SUPPORTED_ALGS)[number];
+  alg: SupportedAlgs;
   cost: number;
   salt: string;
   digest: string;
