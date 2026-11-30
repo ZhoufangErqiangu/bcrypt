@@ -13,7 +13,7 @@ export const BLOWFISH_NUM_ROUNDS = 16;
 /** Algorithm marker written by this library. */
 export const ALG = "2a";
 
-export type SupportedAlgs = "2a" | "2b" | "2y";
+type SupportedAlgs = "2a" | "2b" | "2y";
 
 /** Algorithms accepted by {@link verify}. They only differ for passwords over 72 bytes, which this library rejects. */
 export const SUPPORTED_ALGS: Array<SupportedAlgs> = ["2a", "2b", "2y"] as const;
