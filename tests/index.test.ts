@@ -1,7 +1,9 @@
-import { notEqual, ok, strictEqual } from "node:assert";
+import { doesNotThrow, notEqual, ok, strictEqual, throws } from "node:assert";
 import test, { describe } from "node:test";
 import {
+  DEFAULT_MAX_VERIFY_COST,
   GENSALT_DEFAULT_LOG2_ROUNDS,
+  MAX_PASSWORD_BYTES,
   base642Base64BCrypt,
   base64BCrypt2Base64,
   crypt,
@@ -10,6 +12,7 @@ import {
   generateSalt,
   hash,
   key,
+  needsRehash,
   stream2Word,
   verify,
 } from "../src";
@@ -20,6 +23,12 @@ import { P_ORIG, S_ORIG } from "../src/constant";
 const TEST_SALT = "T84/9HGuysKzz/EoKSDbnQ";
 // 70 61 73 73 77 6f 72 64 31 32 33
 const TEST_PASSWORD = "password123";
+
+// bcrypt salt for TEST_SALT (22 chars, bcrypt alphabet)
+const BCRYPT_SALT = "R6297FEswqIxx9CmIQBZlO";
+const TEST_HASH =
+  "$2a$10$R6297FEswqIxx9CmIQBZlOs6Xvuhbg2FpHBbzdwyOkrfTZRvSJ36m";
+const ABC_HASH = "$2a$10$R6297FEswqIxx9CmIQBZlOysU0RBGjue/0k5GQX/927F6InF5b/mC";
 
 describe("bcrypt unit test", () => {
   test("base64", () => {
@@ -95,16 +104,10 @@ describe("bcrypt unit test", () => {
       GENSALT_DEFAULT_LOG2_ROUNDS,
       base642Base64BCrypt(TEST_SALT),
     );
-    strictEqual(
-      h,
-      "$2a$10$R6297FEswqIxx9CmIQBZlOs6Xvuhbg2FpHBbzdwyOkrfTZRvSJ36m",
-    );
+    strictEqual(h, TEST_HASH);
   });
   test("verify", () => {
-    const v = verify(
-      TEST_PASSWORD,
-      "$2a$10$R6297FEswqIxx9CmIQBZlOs6Xvuhbg2FpHBbzdwyOkrfTZRvSJ36m",
-    );
+    const v = verify(TEST_PASSWORD, TEST_HASH);
     ok(v);
   });
 });
@@ -114,5 +117,187 @@ describe("bcrypt intergration test", () => {
     const h = hash(TEST_PASSWORD);
     const v = verify(TEST_PASSWORD, h);
     ok(v);
+  });
+});
+
+describe("verify: dirty stored data must return false, never throw", () => {
+  const dirtyHashes = [
+    null,
+    undefined,
+    123,
+    {},
+    [],
+    true,
+    "",
+    TEST_HASH.slice(0, 59),
+    TEST_HASH + "x",
+    // valid shape, invalid salt character
+    "$2a$10$" + "!".repeat(22) + TEST_HASH.slice(29),
+    // valid shape, invalid digest character
+    TEST_HASH.slice(0, 29) + "!" + TEST_HASH.slice(30),
+    // unsupported algorithm
+    "$2x$" + TEST_HASH.slice(4),
+    "$2$" + TEST_HASH.slice(4),
+    // out-of-range / non-numeric cost
+    "$2a$03$" + TEST_HASH.slice(7),
+    "$2a$32$" + TEST_HASH.slice(7),
+    "$2a$1x$" + TEST_HASH.slice(7),
+    // junk
+    "not a hash",
+    "$2a$10$",
+  ];
+
+  for (const dirty of dirtyHashes) {
+    test(`verify rejects ${JSON.stringify(dirty)}`, () => {
+      doesNotThrow(() => verify("password123", dirty as string));
+      strictEqual(verify("password123", dirty as string), false);
+    });
+  }
+
+  test("non-string passwords return false", () => {
+    for (const dirty of [null, undefined, 123, {}, []]) {
+      doesNotThrow(() => verify(dirty as unknown as string, TEST_HASH));
+      strictEqual(verify(dirty as unknown as string, TEST_HASH), false);
+    }
+  });
+});
+
+describe("password edge cases", () => {
+  const salt = BCRYPT_SALT;
+  const abcHash = ABC_HASH;
+
+  test("NUL in password is rejected instead of colliding with its prefix", () => {
+    throws(() => hash("abc\0", 4, salt), /NUL/);
+    strictEqual(verify("abc\0", abcHash), false);
+    // historical hash of "abc" still verifies with "abc"
+    ok(verify("abc", abcHash));
+  });
+
+  test("lone surrogates are rejected", () => {
+    throws(() => hash("\ud800", 4, salt), /well-formed Unicode/);
+    throws(() => hash("\udc00", 4, salt), /well-formed Unicode/);
+    throws(() => hash("a\ud800b", 4, salt), /well-formed Unicode/);
+    strictEqual(verify("\ud800", abcHash), false);
+  });
+
+  test("valid surrogate pairs are accepted", () => {
+    const h = hash("😀", 4, salt);
+    ok(verify("😀", h));
+  });
+
+  test("passwords are limited to 72 UTF-8 bytes", () => {
+    strictEqual(MAX_PASSWORD_BYTES, 72);
+
+    const h72 = hash("A".repeat(72), 4, salt);
+    ok(verify("A".repeat(72), h72));
+
+    throws(() => hash("A".repeat(73), 4, salt), RangeError);
+    throws(() => hash("A".repeat(72) + "EVIL", 4, salt), RangeError);
+    throws(() => hash("é".repeat(37), 4, salt), RangeError); // 74 bytes
+    ok(hash("é".repeat(36), 4, salt)); // 72 bytes
+
+    // bcrypt only sees the first 72 bytes, so legacy hashes must not be
+    // silently matched against longer input.
+    strictEqual(verify("A".repeat(73), h72), false);
+    strictEqual(verify("A".repeat(72) + "EVIL", h72), false);
+  });
+
+  test("Unicode is not normalized (documented behaviour)", () => {
+    const precomposed = hash("\u00e9", 4, salt);
+    const decomposed = hash("e\u0301", 4, salt);
+    notEqual(precomposed, decomposed);
+  });
+
+  test("non-string passwords throw in hash", () => {
+    for (const dirty of [null, undefined, 123, {}, []]) {
+      throws(() => hash(dirty as unknown as string), TypeError);
+    }
+  });
+});
+
+describe("hash: salt and cost validation", () => {
+  test("empty salt is not treated as 'generate one'", () => {
+    throws(() => hash("x", 4, ""), TypeError);
+  });
+
+  test("invalid salts are rejected", () => {
+    throws(() => hash("x", 4, "short"), TypeError);
+    throws(() => hash("x", 4, BCRYPT_SALT + "A"), TypeError);
+    throws(() => hash("x", 4, BCRYPT_SALT.slice(1) + "!"), TypeError);
+    throws(() => hash("x", 4, "T84/9HGuysKzz/EoKSDbnQ+A"), TypeError);
+    throws(() => hash("x", 4, null as unknown as string), TypeError);
+  });
+
+  test("valid salt is embedded verbatim", () => {
+    const h = hash("x", 4, BCRYPT_SALT);
+    strictEqual(h.slice(0, 7 + 22), `$2a$04$${BCRYPT_SALT}`);
+    ok(verify("x", h));
+  });
+
+  test("invalid costs are rejected", () => {
+    for (const cost of [3, 32, 4.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      throws(() => hash("x", cost as number, BCRYPT_SALT), RangeError);
+    }
+  });
+});
+
+describe("hash format compatibility", () => {
+  test("$2b$ and $2y$ hashes verify", () => {
+    ok(verify(TEST_PASSWORD, "$2a$" + TEST_HASH.slice(4)));
+    ok(verify(TEST_PASSWORD, "$2b$" + TEST_HASH.slice(4)));
+    ok(verify(TEST_PASSWORD, "$2y$" + TEST_HASH.slice(4)));
+  });
+
+  test("output remains $2a$", () => {
+    ok(hash("x", 4, BCRYPT_SALT).startsWith("$2a$04$"));
+  });
+});
+
+describe("verify: cost cap", () => {
+  test("default cap is 14", () => {
+    strictEqual(DEFAULT_MAX_VERIFY_COST, 14);
+  });
+
+  test("hashes above the cap are rejected without running bcrypt", () => {
+    // Same salt/digest as TEST_HASH, only the cost marker differs.
+    const expensive = "$2a$15$" + TEST_HASH.slice(7);
+    strictEqual(verify(TEST_PASSWORD, expensive), false);
+
+    const absurd = "$2a$31$" + TEST_HASH.slice(7);
+    strictEqual(verify(TEST_PASSWORD, absurd), false);
+  });
+
+  test("maxCost can be raised by the caller", () => {
+    // cost marker 10 is below the default cap, so this also documents that
+    // the option is validated.
+    throws(() => verify(TEST_PASSWORD, TEST_HASH, { maxCost: 3 }), RangeError);
+    throws(() => verify(TEST_PASSWORD, TEST_HASH, { maxCost: 32 }), RangeError);
+    ok(verify(TEST_PASSWORD, TEST_HASH, { maxCost: 10 }));
+  });
+});
+
+describe("needsRehash", () => {
+  test("low cost hashes need a rehash", () => {
+    strictEqual(needsRehash(TEST_HASH), true); // cost 10, target 12
+    strictEqual(needsRehash(TEST_HASH, 10), false);
+    strictEqual(needsRehash("$2a$09$" + TEST_HASH.slice(7), 10), true);
+  });
+
+  test("high cost and alternative algorithms do not", () => {
+    strictEqual(needsRehash("$2a$12$" + TEST_HASH.slice(7)), false);
+    strictEqual(needsRehash("$2b$12$" + TEST_HASH.slice(7)), false);
+    strictEqual(needsRehash("$2y$12$" + TEST_HASH.slice(7)), false);
+  });
+
+  test("malformed hashes need a rehash", () => {
+    for (const dirty of [null, undefined, "", "junk", "$2a$10$"]) {
+      strictEqual(needsRehash(dirty as string), true);
+    }
+  });
+
+  test("invalid target cost throws", () => {
+    throws(() => needsRehash(TEST_HASH, 3), RangeError);
+    throws(() => needsRehash(TEST_HASH, 32), RangeError);
+    throws(() => needsRehash(TEST_HASH, 12.5), RangeError);
   });
 });
